@@ -136,6 +136,11 @@ def fit(args, directory, fold, chats, train, holdout, val, val_examples, pad):
                       flush=True)
             if args.smoke and j >= 3 * accumulation:
                 return
+        if holdout is None:
+            # Nested CV needs blind scores from the fixed final epoch only.
+            history.append(dict(seconds=round(perf_counter()-start, 1),
+                                peak_mib=torch.cuda.max_memory_allocated()//2**20))
+            continue
         scores = score(model, chats, holdout, pad, budget, batch_size)
         metrics = summary([chats[e.index] for e in holdout], scores)
         if args.task != "joint":
@@ -146,6 +151,8 @@ def fit(args, directory, fold, chats, train, holdout, val, val_examples, pad):
                             peak_mib=torch.cuda.max_memory_allocated()//2**20))
         metadata = dict(config, epoch=epoch, history=history)
         write_scores(Path(f"{prefix}-e{epoch}.json"), metadata, scores)
+    if holdout is None:
+        return history, score(model, val, val_examples, pad, budget, batch_size)
     if args.save:
         save_file(model.state_dict(), f"{prefix}.safetensors")
     if val_examples:
