@@ -1,0 +1,238 @@
+"""Fixed pilot and five-fold evaluation for Russian encoders. No data downloads."""
+import argparse
+import csv
+import json
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+
+from .data import NONE, VERTICALS, read_chats, training_subset
+from .diagnostics import bootstrap
+from .dialogs import DialogTokenizer, answers
+from .eda import table
+from .metric import evaluate, read_answer
+from .models import FOLDS, fold_ids
+from .stage2 import HEADER, mapping, result
+from .features import extract
+from .strong import HEADS, ROOT, version
+
+GRID = np.arange(-4, 4.01, .5)
+
+
+def read_run(path, split, fold, fingerprint):
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    cfg = doc["config"]
+    if cfg["version"] != fingerprint or cfg["fold"] != fold:
+        raise ValueError(f"{path}: wrong dataset or fold")
+    if set(doc["scores"]) != {chat.chat_id for chat in split}:
+        raise ValueError(f"{path}: unexpected chat IDs")
+    return cfg, doc["scores"]
+
+
+def choose_threshold(chats, best, keep):
+    """Single threshold shared across all categories. Break ties toward zero."""
+    selected = np.flatnonzero(keep)
+    scores = np.array([best[i][1] for i in selected])
+    correct = np.array([best[i][0] == chats[i].target != NONE for i in selected])
+    truth = np.array([chats[i].target != NONE for i in selected])
+    vert = np.array([chats[i].vertical for i in selected])
+    curves = []
+    for v in VERTICALS:
+        group = vert == v
+        count = truth[group].sum()
+        if not count:
+            raise ValueError("Missing validation stratum")
+        accepted = scores[group, None] >= GRID
+        curves.append(2 * (accepted & correct[group, None]).sum(axis=0) / (count+accepted.sum(axis=0)))
+    avg = np.mean(curves, axis=0)
+    return float(GRID[max(range(len(GRID)), key=lambda k: (avg[k], -abs(GRID[k])))])
+
+
+def winner(scores):
+    return max(scores.items(), key=lambda p: p[1], default=(NONE, -np.inf))
+
+
+def predict(best, threshold):
+    return [text if margin >= threshold else NONE for text, margin in best]
+
+
+def slices(chats, best):
+    """Error types on train for a fixed decision threshold. Rows may overlap."""
+    groups = defaultdict(list)
+    for chat, guess in zip(chats, predict(best, 0), strict=True):
+        opts = {s.value for s in extract(chat, expanded=True)}
+        group = [chat.vertical, "Все", f"Кандидаты · {min(len(opts), 2)}" + ("+" if len(opts) >= 2 else "")]
+        if chat.target != NONE and chat.target not in opts:
+            group.append("Положительные вне списка")
+        for key in group:
+            groups[key].append((chat.target, guess))
+    rows = []
+    for key in [*VERTICALS, "Все", "Кандидаты · 0", "Кандидаты · 1", "Кандидаты · 2+",
+                "Положительные вне списка"]:
+        items = groups[key]
+        rows.append([key, len(items), sum(y != NONE for y, p in items),
+                     sum(y == p != NONE for y, p in items), sum(y == NONE != p for y, p in items),
+                     sum(y != NONE == p for y, p in items), sum(y != p and NONE not in (y, p)
+                                                              for y, p in items)])
+    return rows
+
+
+def pool(options):
+    """Average posterior shares over exact strings, treating NONE as one more outcome."""
+    totals = defaultdict(lambda: -np.inf)
+    null = -np.inf
+    for model in options:
+        log_norm = np.logaddexp.reduce([0., *model.values()])
+        null = np.logaddexp(null, -log_norm)
+        for text, margin in model.items():
+            totals[text] = np.logaddexp(totals[text], margin - log_norm)
+    return {t: float(x - null) for t, x in totals.items()}
+
+
+def compare_pilots(directory, names, output):
+    val = read_chats(directory / "val.csv", labeled=True)
+    train = training_subset(read_chats(directory / "train.csv", labeled=True), val)
+    part = [c for c, f in zip(train, fold_ids(train)) if f == 0]
+    rows = []
+    for name in names:
+        paths = sorted((ROOT / name).glob("fold1-e*.json"))
+        if not paths:
+            raise FileNotFoundError(name)
+        for path in paths:
+            config, scores = read_run(path, part, 1, version(directory))
+            for head in HEADS if config["task"] == "joint" else (config["task"],):
+                values = predict([winner(scores[c.chat_id][head]) for c in part], 0.)
+                label = f"{name}, {head}, {config['epoch']}"
+                rows.append(result(part, values, label))
+    if not rows:
+        raise ValueError("No pilots available")
+    output.write_text(table("Пилоты на фолде 1 · порог 0", HEADER, rows) + "\n", encoding="utf-8")
+
+
+def coverage(directory, names, output):
+    val = read_chats(directory / "val.csv", labeled=True)
+    train = training_subset(read_chats(directory / "train.csv", labeled=True), val)
+    rows, windows = [], []
+    for name in names:
+        tok = DialogTokenizer(name)
+        counts = defaultdict(lambda: np.zeros(5, dtype=int))
+        sizes = []
+        for i, chat in enumerate(train):
+            parts = tok.example(i, chat).segments
+            sizes.append(len(parts))
+            if chat.target == NONE:
+                continue
+            qa = any(answers(chat, s) for s in parts)
+            rank = any(v == chat.target for s in parts for _, _, v in s.candidates)
+            counts[chat.vertical] += [1, qa, rank, qa and not rank, not (qa or rank)]
+        for v in VERTICALS:
+            rows.append([name, v, *counts[v]])
+        rows.append([name, "Все", *sum(counts.values())])
+        windows.append([name, len(sizes), sum(sizes), sum(x > 1 for x in sizes), max(sizes)])
+    output.write_text(table("Достижимость эталона на train",
+                            ["Модель", "Раздел", "T", "QA", "Список", "Только QA", "Ни один"],
+                            rows) + "\n\n" + table("Окна с текстом покупателя",
+                            ["Модель", "Диалогов", "Окон", "Более одного окна", "Максимум"],
+                            windows) + "\n", encoding="utf-8", newline="\n")
+
+
+def compare_full(directory, name, epoch, with_val, output):
+    val = read_chats(directory / "val.csv", labeled=True)
+    train = training_subset(read_chats(directory / "train.csv", labeled=True), val)
+    folds = fold_ids(train)
+    folder = ROOT / name
+    fp = version(directory)
+    oof, heldout = {}, []
+    common = None
+    for fold in range(1, FOLDS+1):
+        split = [c for i, c in enumerate(train) if folds[i] == fold-1]
+        config, scores = read_run(folder / f"fold{fold}-e{epoch}.json", split, fold, fp)
+        settings = {k: v for k, v in config.items() if k not in ("history", "fold")}
+        if common and common != settings:
+            raise ValueError("Mixed training configurations")
+        common = settings
+        oof.update(scores)
+        if with_val:
+            meta, scores = read_run(folder / f"fold{fold}-val.json", val, fold, fp)
+            if meta != config:
+                raise ValueError("Different epoch or training run used to score val")
+            heldout.append(scores)
+    fixed, calibrated, per_fold, limits, valid_rows, analyses, audit = [], [], [], [], [], [], []
+    for head in HEADS if common["task"] == "joint" else (common["task"],):
+        best = [winner(oof[c.chat_id][head]) for c in train]
+        base = predict(best, 0)
+        fixed.append(result(train, base, head))
+        audit.append(table(f"OOF · ошибки {head}, порог 0",
+                           ["Срез", "N", "T", "C", "Лишняя", "Пропуск", "Неверная цена"],
+                           slices(train, best)))
+        cv = np.full(len(train), NONE, dtype=object)
+        cuts = []
+        for f in range(FOLDS):
+            cut = choose_threshold(train, best, folds != f)
+            cuts.append(cut)
+            ids = np.flatnonzero(folds == f)
+            cv[ids] = predict([best[i] for i in ids], cut)
+            per_fold.append(result([train[i] for i in ids], [base[i] for i in ids], f"{head} · {f+1}"))
+        calibrated.append(result(train, cv, head))
+        final = choose_threshold(train, best, folds >= 0)
+        limits.append([head, *cuts, final])
+        if with_val:
+            pooled = [winner(pool([s[c.chat_id][head] for s in heldout])) for c in val]
+            values = predict(pooled, final)
+            valid_rows.append(result(val, values, head))
+            pred = mapping(val, values)
+            path = folder / f"{head}-val.csv"
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["chat_id", "target_price"])
+                writer.writerows(pred.items())
+            if read_answer(path) != pred:
+                raise ValueError("CSV round trip failed")
+            for c in val:
+                p = pred[c.chat_id]
+                if p != NONE and not any(p in t for t in c.buyer):
+                    raise ValueError("Prediction outside buyer messages")
+            rows = []
+            for v, s in evaluate(val, pred).items():
+                group = [c for c in val if c.vertical == v]
+                extra = sum(c.target == NONE != pred[c.chat_id] for c in group)
+                missed = sum(c.target != NONE == pred[c.chat_id] for c in group)
+                rows.append([v, s.predicted, s.truth, s.correct, extra, missed, s.truth - missed - s.correct])
+            analyses.append(table(f"Val · {head}", ["Раздел", "P", "T", "C", "Лишняя", "Пропуск",
+                                                   "Неверная цена"], rows))
+            reference = Path("artifacts/minilm/Mix25-val.csv")
+            if reference.exists():
+                analyses.append(table(f"Val · {head} и разность относительно Mix25",
+                                      ["F1", "2.5%", "Медиана", "97.5%"],
+                                      bootstrap(val, read_answer(reference), pred)))
+    parts = [f"# {name} · эпоха {epoch}", table("OOF · фиксированный порог 0", HEADER, fixed),
+             table("Фолды · фиксированный порог 0", HEADER, per_fold),
+             table("Диагностика · порог по четырём другим наборам OOF", HEADER, calibrated),
+             "Это не вложенная валидация. Прогнозы на соседних фолдах получены моделями с пересекающимися обучающими выборками.",
+             table("Общие пороги", ["Вариант", "1", "2", "3", "4", "5", "Весь OOF"], limits)]
+    if with_val:
+        parts.append(table("Val · усреднение пяти моделей", HEADER, valid_rows))
+        parts.extend(analyses)
+    parts.extend(audit)
+    output.write_text("\n\n".join(parts)+"\n", encoding="utf-8", newline="\n")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=Path("."))
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--pilots", nargs="+")
+    group.add_argument("--full")
+    group.add_argument("--coverage", nargs="+")
+    parser.add_argument("--epoch", type=int, default=3)
+    parser.add_argument("--with-val", action="store_true")
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    args.out.parent.mkdir(exist_ok=True, parents=True)
+    if args.pilots:
+        compare_pilots(args.data, args.pilots, args.out)
+    elif args.full:
+        compare_full(args.data, args.full, args.epoch, args.with_val, args.out)
+    else:
+        coverage(args.data, args.coverage, args.out)
