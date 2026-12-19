@@ -52,6 +52,14 @@ class ObjectiveTests(unittest.TestCase):
         self.assertEqual(choose_threshold(chats, best, np.ones(len(chats), bool)), .5)
         self.assertEqual(choose_threshold(chats, best, np.arange(len(chats)) < 4), 0.)
 
+    def test_threshold_applies_before_averaging(self):
+        from price.compare import pool, predict, winner
+        # A single confident extraction cannot beat four confident abstentions.
+        options = [{"5": 100.}] + [{"5": -100.}] * 4
+        self.assertEqual(predict([winner(pool(options, -4.))], 0.), [NONE])
+        for x in [-5., -4., -3.]:
+            self.assertAlmostEqual(pool([{"5": x}] * 5, -4.)["5"], x + 4)
+
     def test_null_and_unavailable_label(self):
         from dataclasses import replace
         from price.objectives import supervision

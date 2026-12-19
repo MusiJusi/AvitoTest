@@ -11,7 +11,7 @@ from .data import NONE, VERTICALS, read_chats, training_subset
 from .diagnostics import bootstrap
 from .dialogs import DialogTokenizer, answers
 from .eda import table
-from .metric import evaluate, read_answer
+from .metric import evaluate, macro_f1, read_answer
 from .models import FOLDS, fold_ids
 from .stage2 import HEADER, mapping, result
 from .features import extract
@@ -57,6 +57,22 @@ def predict(best, threshold):
     return [text if margin >= threshold else NONE for text, margin in best]
 
 
+def compare_answers(chats, previous, current, title):
+    rows = []
+    for v in [*VERTICALS, "Все"]:
+        a = b = both = 0
+        for chat in chats:
+            if v not in (chat.vertical, "Все"):
+                continue
+            x, y = previous[chat.chat_id], current[chat.chat_id]
+            if x != y:
+                a += int(y == chat.target)
+                b += int(x == chat.target)
+                both += int(chat.target not in (x, y))
+        rows.append([v, a+b+both, a, b, both])
+    return table(title, ["Раздел", "Изменено", "Исправлено", "Новых ошибок", "Оба неверны"], rows)
+
+
 def slices(chats, best):
     """Error types on train for a fixed decision threshold. Rows may overlap."""
     groups = defaultdict(list)
@@ -78,13 +94,13 @@ def slices(chats, best):
     return rows
 
 
-def pool(options):
-    """Average posterior shares over exact strings, treating NONE as one more outcome."""
+def pool(options, threshold=0.):
+    """Apply the single-model cutoff to NONE before pooling posterior shares."""
     totals = defaultdict(lambda: -np.inf)
     null = -np.inf
     for model in options:
-        log_norm = np.logaddexp.reduce([0., *model.values()])
-        null = np.logaddexp(null, -log_norm)
+        log_norm = np.logaddexp.reduce([threshold, *model.values()])
+        null = np.logaddexp(null, threshold - log_norm)
         for text, margin in model.items():
             totals[text] = np.logaddexp(totals[text], margin - log_norm)
     return {t: float(x - null) for t, x in totals.items()}
@@ -159,8 +175,14 @@ def compare_full(directory, name, epoch, with_val, output):
                 raise ValueError("Different epoch or training run used to score val")
             heldout.append(scores)
     fixed, calibrated, per_fold, limits, valid_rows, analyses, audit = [], [], [], [], [], [], []
-    for head in HEADS if common["task"] == "joint" else (common["task"],):
-        best = [winner(oof[c.chat_id][head]) for c in train]
+    heads = HEADS if common["task"] == "joint" else (common["task"],)
+    options = {h: [winner(oof[c.chat_id][h]) for c in train] for h in heads}
+    fixed_preds = {h: mapping(train, predict(options[h], 0)) for h in heads}
+    chosen = max(heads, key=lambda h: macro_f1(evaluate(train, fixed_preds[h])))
+    if "list" in heads and "qa" in heads:
+        audit.append(compare_answers(train, fixed_preds["list"], fixed_preds["qa"],
+                                     "OOF · переход от списка к QA при пороге 0"))
+    for head, best in options.items():
         base = predict(best, 0)
         fixed.append(result(train, base, head))
         audit.append(table(f"OOF · ошибки {head}, порог 0",
@@ -177,9 +199,9 @@ def compare_full(directory, name, epoch, with_val, output):
         calibrated.append(result(train, cv, head))
         final = choose_threshold(train, best, folds >= 0)
         limits.append([head, *cuts, final])
-        if with_val:
-            pooled = [winner(pool([s[c.chat_id][head] for s in heldout])) for c in val]
-            values = predict(pooled, final)
+        if with_val and head == chosen:
+            pooled = [winner(pool([s[c.chat_id][head] for s in heldout], final)) for c in val]
+            values = predict(pooled, 0.)
             valid_rows.append(result(val, values, head))
             pred = mapping(val, values)
             path = folder / f"{head}-val.csv"
@@ -203,6 +225,8 @@ def compare_full(directory, name, epoch, with_val, output):
                                                    "Неверная цена"], rows))
             reference = Path("artifacts/minilm/Mix25-val.csv")
             if reference.exists():
+                analyses.append(compare_answers(val, read_answer(reference), pred,
+                                                 f"Val · переход от Mix25 к {head}"))
                 analyses.append(table(f"Val · {head} и разность относительно Mix25",
                                       ["F1", "2.5%", "Медиана", "97.5%"],
                                       bootstrap(val, read_answer(reference), pred)))
@@ -211,6 +235,7 @@ def compare_full(directory, name, epoch, with_val, output):
              table("Диагностика · порог по четырём другим наборам OOF", HEADER, calibrated),
              "Это не вложенная валидация. Прогнозы на соседних фолдах получены моделями с пересекающимися обучающими выборками.",
              table("Общие пороги", ["Вариант", "1", "2", "3", "4", "5", "Весь OOF"], limits)]
+    parts.append(f"Выбор по OOF при пороге 0 — **{chosen}**.")
     if with_val:
         parts.append(table("Val · усреднение пяти моделей", HEADER, valid_rows))
         parts.extend(analyses)
