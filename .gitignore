@@ -1,0 +1,16 @@
+# Private inputs, predictions and model artifacts
+*.csv
+*.jsonl
+*.parquet
+*.zip
+data/
+artifacts/
+checkpoints/
+*.safetensors
+*.pt
+*.pkl
+.venv*/
+__pycache__/
+.ipynb_checkpoints/
+.pytest_cache/
+.env
