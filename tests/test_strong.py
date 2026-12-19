@@ -60,6 +60,27 @@ class ObjectiveTests(unittest.TestCase):
         for x in [-5., -4., -3.]:
             self.assertAlmostEqual(pool([{"5": x}] * 5, -4.)["5"], x + 4)
 
+    def test_pairing_encoders_by_chat_and_head(self):
+        from price.compare import combine
+        one = {"007": {"qa": {"10": 1.}, "mix": {"20": 1.}, "list": {}}}
+        two = {"007": {"qa": {"30": 1.}, "mix": {"20": 1.}, "list": {}}}
+        row = combine(one, two)["007"]
+        self.assertEqual(set(row["AB-qa"]), {"10", "30"})
+        self.assertEqual(row["AB-list"], {})
+        self.assertAlmostEqual(row["AB-mix"]["20"], 1.)
+        self.assertEqual(row["A-qa"], {"10": 1.})
+        with self.assertRaises(ValueError):
+            combine(one, {"7": two["007"]})
+
+    def test_inference_aggregates_by_fold_then_by_chat(self):
+        from price.predict_strong import aggregate
+        x = [[{"10": 3.}, {"15": -1.}], [{}, {"15": -1.}], [{"10": 2.}, {}]]
+        y = [[{"10": 4.}, {}], [{"20": 5.}, {"15": -3.}], [{"10": 2.}, {}]]
+        self.assertEqual(aggregate([x, y], 0.), ["10", NONE])
+        self.assertEqual(aggregate([x], -3.), ["10", "15"])
+        with self.assertRaises(ValueError):
+            aggregate([x, y[:-1]], 0.)
+
     def test_null_and_unavailable_label(self):
         from dataclasses import replace
         from price.objectives import supervision

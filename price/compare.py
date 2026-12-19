@@ -94,6 +94,27 @@ def slices(chats, best):
     return rows
 
 
+def inspect_mistakes(chats, best):
+    """Partition missed and mismatched prices without disclosing any text."""
+    counts = defaultdict(lambda: np.zeros(5, dtype=int))
+    for chat, (price, margin) in zip(chats, best, strict=True):
+        y = chat.target
+        if y == NONE:
+            continue
+        group = counts[chat.vertical]
+        if margin < 0:
+            group[0 if price == y else 1] += 1
+        elif price != y:
+            digits = "".join(filter(str.isdigit, price))
+            if digits and digits == "".join(filter(str.isdigit, y)):
+                group[2] += 1
+            elif y in price or price in y:
+                group[3] += 1
+            else:
+                group[4] += 1
+    return [[v, *counts[v]] for v in VERTICALS]
+
+
 def pool(options, threshold=0.):
     """Apply the single-model cutoff to NONE before pooling posterior shares."""
     totals = defaultdict(lambda: -np.inf)
@@ -106,24 +127,70 @@ def pool(options, threshold=0.):
     return {t: float(x - null) for t, x in totals.items()}
 
 
+def combine(first, second):
+    """Keep both baselines and an equally weighted ensemble of matching heads."""
+    if first.keys() != second.keys():
+        raise ValueError("Mismatched IDs across encoders")
+    combined = {}
+    for key, a in first.items():
+        b = second[key]
+        combined[key] = {**{f"A-{h}": a[h] for h in HEADS},
+                         **{f"B-{h}": b[h] for h in HEADS},
+                         **{f"AB-{h}": pool([a[h], b[h]]) for h in HEADS}}
+    return combined
+
+
+def write_predictions(chats, pred, path):
+    from .metric import validate_ids
+    validate_ids(chats, pred)
+    for c in chats:
+        p = pred[c.chat_id]
+        if p != NONE and not any(p in t for t in c.buyer):
+            raise ValueError("Prediction outside buyer messages")
+    path.parent.mkdir(exist_ok=True, parents=True)
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["chat_id", "target_price"])
+        writer.writerows(pred.items())
+    if read_answer(path) != pred:
+        raise ValueError("CSV round trip failed")
+
+
 def compare_pilots(directory, names, output):
     val = read_chats(directory / "val.csv", labeled=True)
     train = training_subset(read_chats(directory / "train.csv", labeled=True), val)
     part = [c for c, f in zip(train, fold_ids(train)) if f == 0]
-    rows = []
+    rows, russian = [], {}
     for name in names:
         paths = sorted((ROOT / name).glob("fold1-e*.json"))
         if not paths:
             raise FileNotFoundError(name)
         for path in paths:
             config, scores = read_run(path, part, 1, version(directory))
+            if config["task"] == "joint" and config["epoch"] == 3:
+                russian[config["model"]] = scores
             for head in HEADS if config["task"] == "joint" else (config["task"],):
                 values = predict([winner(scores[c.chat_id][head]) for c in part], 0.)
                 label = f"{name}, {head}, {config['epoch']}"
                 rows.append(result(part, values, label))
     if not rows:
         raise ValueError("No pilots available")
-    output.write_text(table("Пилоты на фолде 1 · порог 0", HEADER, rows) + "\n", encoding="utf-8")
+    extra = ""
+    if "modern" in russian and "large" in russian:
+        combined = combine(russian["modern"], russian["large"])
+        preds = {}
+        for key in next(iter(combined.values())):
+            values = predict([winner(combined[c.chat_id][key]) for c in part], 0.)
+            preds[key] = mapping(part, values)
+            if key.startswith("AB-"):
+                rows.append(result(part, values, key + ", 3"))
+        a, b = [max((k for k in preds if k.startswith(prefix)),
+                    key=lambda k: macro_f1(evaluate(part, preds[k]))) for prefix in ("A-", "B-")]
+        extra = "\n\n" + table(f"Фолд 1 · {b} относительно {a}, A — modern, B — large",
+                               ["F1", "2.5%", "Медиана", "97.5%"],
+                               bootstrap(part, preds[a], preds[b]))
+    output.write_text(table("Пилоты на фолде 1 · порог 0", HEADER, rows) + extra + "\n",
+                      encoding="utf-8", newline="\n")
 
 
 def coverage(directory, names, output):
@@ -153,17 +220,14 @@ def coverage(directory, names, output):
                             windows) + "\n", encoding="utf-8", newline="\n")
 
 
-def compare_full(directory, name, epoch, with_val, output):
-    val = read_chats(directory / "val.csv", labeled=True)
-    train = training_subset(read_chats(directory / "train.csv", labeled=True), val)
-    folds = fold_ids(train)
-    folder = ROOT / name
-    fp = version(directory)
+def load_folds(folder, train, folds, val, epoch, with_val, fp):
     oof, heldout = {}, []
     common = None
     for fold in range(1, FOLDS+1):
         split = [c for i, c in enumerate(train) if folds[i] == fold-1]
         config, scores = read_run(folder / f"fold{fold}-e{epoch}.json", split, fold, fp)
+        if config["epoch"] != epoch:
+            raise ValueError("Mismatched epoch")
         settings = {k: v for k, v in config.items() if k not in ("history", "fold")}
         if common and common != settings:
             raise ValueError("Mixed training configurations")
@@ -174,20 +238,48 @@ def compare_full(directory, name, epoch, with_val, output):
             if meta != config:
                 raise ValueError("Different epoch or training run used to score val")
             heldout.append(scores)
+    return common, oof, heldout
+
+
+def compare_full(directory, name, epoch, with_val, output, partner=None):
+    val = read_chats(directory / "val.csv", labeled=True)
+    train = training_subset(read_chats(directory / "train.csv", labeled=True), val)
+    folds = fold_ids(train)
+    folder = ROOT / name
+    families = [name]
+    inputs = (train, folds, val, epoch, with_val, version(directory))
+    common, oof, heldout = load_folds(folder, *inputs)
     fixed, calibrated, per_fold, limits, valid_rows, analyses, audit = [], [], [], [], [], [], []
     heads = HEADS if common["task"] == "joint" else (common["task"],)
+    if partner:
+        families.append(partner)
+        meta, other, other_val = load_folds(ROOT / partner, *inputs)
+        if common["task"] != "joint" or meta["task"] != "joint" or meta["model"] == common["model"]:
+            raise ValueError("Expected distinct joint encoders")
+        oof = combine(oof, other)
+        heldout = [combine(a, b) for a, b in zip(heldout, other_val, strict=True)]
+        heads = tuple(next(iter(oof.values())))
+        name = f"A — {name}, B — {partner}, AB — среднее вероятностей"
+        folder = ROOT / "combined"
+        folder.mkdir(exist_ok=True)
     options = {h: [winner(oof[c.chat_id][h]) for c in train] for h in heads}
     fixed_preds = {h: mapping(train, predict(options[h], 0)) for h in heads}
     chosen = max(heads, key=lambda h: macro_f1(evaluate(train, fixed_preds[h])))
-    if "list" in heads and "qa" in heads:
-        audit.append(compare_answers(train, fixed_preds["list"], fixed_preds["qa"],
+    prefix = chosen.split("-")[0] + "-" if partner else ""
+    if prefix+"list" in heads and prefix+"qa" in heads:
+        audit.append(compare_answers(train, fixed_preds[prefix+"list"], fixed_preds[prefix+"qa"],
                                      "OOF · переход от списка к QA при пороге 0"))
+    audit.append(table(f"OOF · пропуски и неверные суммы для {chosen}, порог 0",
+                       ["Раздел", "Пропуск, цена на первом месте", "Другие пропуски",
+                        "Те же цифры", "Вложенные строки с другими цифрами или без цифр", "Остальные неверные"],
+                       inspect_mistakes(train, options[chosen])))
     for head, best in options.items():
         base = predict(best, 0)
         fixed.append(result(train, base, head))
-        audit.append(table(f"OOF · ошибки {head}, порог 0",
-                           ["Срез", "N", "T", "C", "Лишняя", "Пропуск", "Неверная цена"],
-                           slices(train, best)))
+        if not partner or head.startswith(prefix):
+            audit.append(table(f"OOF · ошибки {head}, порог 0",
+                               ["Срез", "N", "T", "C", "Лишняя", "Пропуск", "Неверная цена"],
+                               slices(train, best)))
         cv = np.full(len(train), NONE, dtype=object)
         cuts = []
         for f in range(FOLDS):
@@ -199,22 +291,20 @@ def compare_full(directory, name, epoch, with_val, output):
         calibrated.append(result(train, cv, head))
         final = choose_threshold(train, best, folds >= 0)
         limits.append([head, *cuts, final])
+        if head == chosen and epoch == common["epochs"] and (not partner or epoch == meta["epochs"]):
+            selected = families
+            if partner and not head.startswith("AB-"):
+                selected = [families[int(head.startswith("B-"))]]
+            recipe = dict(families=selected, head=head.split("-")[-1], threshold=final,
+                          epoch=epoch, version=common["version"])
+            (folder / "recipe.json").write_text(json.dumps(recipe, indent=2), encoding="utf-8")
         if with_val and head == chosen:
             pooled = [winner(pool([s[c.chat_id][head] for s in heldout], final)) for c in val]
             values = predict(pooled, 0.)
             valid_rows.append(result(val, values, head))
             pred = mapping(val, values)
             path = folder / f"{head}-val.csv"
-            with path.open("w", encoding="utf-8", newline="") as stream:
-                writer = csv.writer(stream)
-                writer.writerow(["chat_id", "target_price"])
-                writer.writerows(pred.items())
-            if read_answer(path) != pred:
-                raise ValueError("CSV round trip failed")
-            for c in val:
-                p = pred[c.chat_id]
-                if p != NONE and not any(p in t for t in c.buyer):
-                    raise ValueError("Prediction outside buyer messages")
+            write_predictions(val, pred, path)
             rows = []
             for v, s in evaluate(val, pred).items():
                 group = [c for c in val if c.vertical == v]
@@ -237,7 +327,7 @@ def compare_full(directory, name, epoch, with_val, output):
              table("Общие пороги", ["Вариант", "1", "2", "3", "4", "5", "Весь OOF"], limits)]
     parts.append(f"Выбор по OOF при пороге 0 — **{chosen}**.")
     if with_val:
-        parts.append(table("Val · усреднение пяти моделей", HEADER, valid_rows))
+        parts.append(table("Val · усреднение пяти фолдов", HEADER, valid_rows))
         parts.extend(analyses)
     parts.extend(audit)
     output.write_text("\n\n".join(parts)+"\n", encoding="utf-8", newline="\n")
@@ -249,6 +339,7 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--pilots", nargs="+")
     group.add_argument("--full")
+    parser.add_argument("--partner", help="Second joint encoder family for --full")
     group.add_argument("--coverage", nargs="+")
     parser.add_argument("--epoch", type=int, default=3)
     parser.add_argument("--with-val", action="store_true")
@@ -258,6 +349,6 @@ if __name__ == "__main__":
     if args.pilots:
         compare_pilots(args.data, args.pilots, args.out)
     elif args.full:
-        compare_full(args.data, args.full, args.epoch, args.with_val, args.out)
+        compare_full(args.data, args.full, args.epoch, args.with_val, args.out, args.partner)
     else:
         coverage(args.data, args.coverage, args.out)
