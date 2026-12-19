@@ -20,6 +20,7 @@ from threadpoolctl import threadpool_limits
 
 CONTROL = "AB-mix"
 PRIMARY = "AB + Verify"
+REFERENCE = "Этап 4 · 80% train"
 HEADS = ("A-qa", "B-qa", "A-list", "B-list", "A-mix", "B-mix", "AB-mix")
 
 
@@ -126,7 +127,7 @@ def evaluate_fold(chats, plan, intent_only=False):
             result = predict(values[len(cal):], threshold)
             dest[name] = {c.chat_id: t for c, t in zip(held, result, strict=True)}
     prev = previous(held, plan.outer)
-    fixed["Этап 4 · 80% train"] = {k: t if m >= 0 else NONE for k, (t, m) in prev.items()}
+    fixed[REFERENCE] = {k: t if m >= 0 else NONE for k, (t, m) in prev.items()}
     return held, cuts, fixed, tuned
 
 
@@ -161,6 +162,20 @@ def error_rows(chats, predictions):
     return rows
 
 
+def paired_results(chats, baseline, alternatives, title):
+    rows = []
+    before = macro_f1(evaluate(chats, baseline))
+    for model, p in alternatives.items():
+        if p is baseline:
+            continue
+        gain = sum(p[c.chat_id] == c.target != baseline[c.chat_id] for c in chats)
+        loss = sum(baseline[c.chat_id] == c.target != p[c.chat_id] for c in chats)
+        delta = macro_f1(evaluate(chats, p)) - before
+        lo, hi = group_bootstrap(chats, baseline, p)
+        rows.append([model, gain, loss, f"{delta:+.5f}", f"{lo:+.5f}", f"{hi:+.5f}"])
+    return table(title, ["Вариант", "Исправлено", "Новых ошибок", "Δ", "2,5%", "97,5%"], rows)
+
+
 def report(outers, intent_only=False):
     chats, fixed, tuned = [], defaultdict(dict), defaultdict(dict)
     cuts, fold_rows = [], []
@@ -181,22 +196,16 @@ def report(outers, intent_only=False):
              table("Пороги по C", ["Фолд", "Вариант", "Порог"], cuts)]
     if len(outers) > 1:
         parts.append(table("Внешние части · порог 0", ["Фолд", *header], fold_rows))
-    paired = []
-    for model, p in fixed.items():
-        if model == CONTROL:
-            continue
-        a = fixed[CONTROL]
-        gain = sum(p[c.chat_id] == c.target != a[c.chat_id] for c in chats)
-        loss = sum(a[c.chat_id] == c.target != p[c.chat_id] for c in chats)
-        delta = macro_f1(evaluate(chats, p)) - macro_f1(evaluate(chats, a))
-        lo, hi = group_bootstrap(chats, a, p)
-        paired.append([model, gain, loss, f"{delta:+.5f}", f"{lo:+.5f}", f"{hi:+.5f}"])
-    parts.append(table("Относительно AB-mix · порог 0",
-                       ["Вариант", "Исправлено", "Новых ошибок", "Δ", "2,5%", "97,5%"], paired))
+    parts.append(paired_results(chats, fixed[CONTROL], fixed, "Относительно AB-mix · порог 0"))
+    parts.append(paired_results(chats, tuned[CONTROL], tuned, "Относительно AB-mix · пороги по C"))
+    parts.append(paired_results(chats, fixed[REFERENCE], tuned,
+                                "Относительно этапа 4 с порогом 0 · новые пороги по C"))
     key = "Intent" if intent_only else PRIMARY
     parts.append(compare_answers(chats, fixed[CONTROL], fixed[key], f"{CONTROL} → {key} · порог 0"))
     parts.append(table("Ошибки при пороге 0", ["Вариант", "Раздел", "Лишняя", "Пропуск",
                                                "Другая цена", "Всего"], error_rows(chats, fixed)))
+    parts.append(table("Ошибки при порогах по C", ["Вариант", "Раздел", "Лишняя", "Пропуск",
+                                                  "Другая цена", "Всего"], error_rows(chats, tuned)))
     return "\n\n".join(parts)+"\n"
 
 
