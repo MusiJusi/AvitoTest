@@ -1,7 +1,9 @@
 # Максимальная цена покупателя в диалоге Авито
 
-На втором этапе ансамбль логистической регрессии и LightGBM достиг **0,82200 macro-F1 на val**. На пяти фолдах очищенного train с вложенным подбором порогов результат составил **0,81485**. Это промежуточный результат. Итоговая модель и файл для сдачи пока не выбраны.
+Текущий лучший результат — **0,83764 macro-F1 на val**. Сочетаем оценки MiniLM (25%) и ансамбля логистической регрессии с LightGBM (75%). На пяти фолдах очищенного train при фиксированном пороге 0,35 получили 0,82167. Это исследовательская оценка после сравнения весов. Файл для сдачи пока не готовился.
 
+- [MiniLM, сравнение весов и прямое извлечение границ](reports/stage3.md)
+- [Таблицы третьего этапа](reports/stage3-tables.md)
 - [Как устроены модели, оценка и разбор ошибок](reports/stage2.md)
 - [Таблицы второго этапа](reports/stage2-tables.md)
 - [Выводы, примеры ошибок и план экспериментов](reports/research.md)
@@ -30,6 +32,29 @@ python -m venv .venv
 `price.eda` проверяет три файла и пересоздаёт `reports/tables.md`. Для этого шага и метрики достаточно стандартной библиотеки. `price.stage2` читает train и val, пересоздаёт `reports/stage2-tables.md` и с флагом `--with-val` сохраняет локальные прогнозы для val. Без него выполняется только кросс-валидация, при очистке train из val используются ID и тексты для исключения пересечений. Обе команды поддерживают `--out` для записи отчёта в другой файл. Параметры бутстрэпа зафиксированы в `price/diagnostics.py`.
 
 Данные и предсказания исключены через `.gitignore`. Не публикуйте исходные CSV, логи с сообщениями или ноутбуки с выводом переписок.
+
+## Третий этап на GPU
+
+Проверено на RTX 5070 Ti Laptop с BF16. Для CPU-экспериментов достаточно предыдущего раздела. Дополнительные пакеты и публичные веса можно подготовить один раз. Веса загружаются по фиксированной ревизии без обращения к CSV. Для уже подготовленного компьютера повторная загрузка не нужна.
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements-gpu.txt
+.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; from price.windows import MODEL, REVISION; snapshot_download(MODEL, revision=REVISION, local_dir='artifacts/backbone', allow_patterns=['config.json','model.safetensors','tokenizer.json'])"
+```
+
+Для подготовленного таким образом каталога выполнить следующие команды.
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\python.exe -m price.neural --model artifacts/backbone --smoke
+.venv\Scripts\python.exe -m price.alignment --model artifacts/backbone
+.venv\Scripts\python.exe -m price.neural --model artifacts/backbone
+.venv\Scripts\python.exe -m price.stage3 --with-val
+.venv\Scripts\python.exe -m price.metric val.csv artifacts/minilm/Mix25-val.csv
+.venv\Scripts\python.exe -m price.qa --model artifacts/backbone --fold 1
+```
+
+Если ревизия уже есть в стандартном кеше Hugging Face, можно опустить `--model artifacts/backbone`. Обучение и анализ работают локально. `price.neural` записывает оценки по фолдам в `artifacts/minilm`, а `price.stage3` заново обучает классические модели и строит таблицы. Файлы оценок зависят от порядка строк и версии генератора. После изменений данных, кода кандидатов или энкодера нужно пересоздать все пять файлов одним запуском. Последняя команда запускает отдельную пробу прямого извлечения границ.
 
 ## Проверка будущих предсказаний
 

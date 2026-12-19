@@ -147,6 +147,12 @@ def predict(model, chats, windows, pad):
     return np.where(best >= np.log(.35/.65), values, NONE)
 
 
+def boundary_loss(logits, targets):
+    # Average the two token cross-entropies without CUDA's nondeterministic NLL2D kernel.
+    log_probs = logits.log_softmax(dim=1)
+    return -log_probs.gather(1, targets[:, None, :]).mean()
+
+
 def fit(chats, windows, pad, folds, fold, directory):
     start = perf_counter()
     torch.manual_seed(SEED+fold)
@@ -166,7 +172,7 @@ def fit(chats, windows, pad, folds, fold, directory):
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 logits = model(*collate(group, pad))
-                loss = nn.functional.cross_entropy(logits, y)
+                loss = boundary_loss(logits, y)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.)
             optimizer.step()

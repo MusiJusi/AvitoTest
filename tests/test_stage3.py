@@ -67,6 +67,17 @@ class WindowTests(unittest.TestCase):
 
 @unittest.skipIf(Corpus is None, "Install requirements-gpu.txt for QA tests")
 class ReaderTests(unittest.TestCase):
+    def test_loss_matches_cross_entropy(self):
+        import torch
+        from price.qa import boundary_loss
+        x = torch.tensor([[[1., 0.], [2., 4.], [0., 1.]], [[0., 1.], [2., 3.], [1., 4.]]],
+                         requires_grad=True)
+        y = torch.tensor([[0, 0], [1, 2]])
+        reference = torch.nn.functional.cross_entropy(x, y)
+        loss = boundary_loss(x, y)
+        torch.testing.assert_close(loss, reference)
+        torch.testing.assert_close(torch.autograd.grad(loss, x)[0], torch.autograd.grad(reference, x)[0])
+
     def test_alignment_and_no_partial_numbers(self):
         from price.qa import align
         chat = Chat("1", "Goods", ((False, "250 25"),), "25")
