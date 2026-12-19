@@ -9,6 +9,10 @@ checkpoints/
 *.safetensors
 *.pt
 *.pkl
+*.npz
+*.npy
+*.ckpt
+*.bin
 .venv*/
 __pycache__/
 .ipynb_checkpoints/
