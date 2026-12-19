@@ -1,7 +1,10 @@
 # Максимальная цена покупателя в диалоге Авито
 
-Текущий лучший результат — **0,83764 macro-F1 на val**. Сочетаем оценки MiniLM (25%) и ансамбля логистической регрессии с LightGBM (75%). На пяти фолдах очищенного train при фиксированном пороге 0,35 получили 0,82167. Это исследовательская оценка после сравнения весов. Файл для сдачи пока не готовился.
+Текущий результат — **0,89552 Macro-F1 на val**. Ансамбль RuModernBERT-base и ruRoBERTa-large одновременно извлекает фрагменты и сравнивает предложенные цены с NONE. На пяти фолдах очищенного train при пороге 0 получили 0,88044. Единый порог −0,5 для val выбран по train. Повторный запуск из сохранённых моделей воспроизвёл CSV побайтово. Файл для сдачи пока не готовился.
 
+- [Этап 4. Итоговый выбор, надёжность и ошибки](reports/stage4.md)
+- [Протокол, публичные решения и гипотезы](reports/protocol4.md)
+- [Сравнение девяти вариантов на пяти фолдах](reports/cv4.md)
 - [MiniLM, сравнение весов и прямое извлечение границ](reports/stage3.md)
 - [Таблицы третьего этапа](reports/stage3-tables.md)
 - [Как устроены модели, оценка и разбор ошибок](reports/stage2.md)
@@ -55,6 +58,46 @@ python -m venv .venv
 ```
 
 Если ревизия уже есть в стандартном кеше Hugging Face, можно опустить `--model artifacts/backbone`. Обучение и анализ работают локально. `price.neural` записывает оценки по фолдам в `artifacts/minilm`, а `price.stage3` заново обучает классические модели и строит таблицы. Файлы оценок зависят от порядка строк и версии генератора. После изменений данных, кода кандидатов или энкодера нужно пересоздать все пять файлов одним запуском. Последняя команда запускает отдельную пробу прямого извлечения границ.
+
+## Этап 4. Русскоязычные энкодеры и выбор цены
+
+Понадобятся Python 3.14 и окружение из `requirements-gpu.txt` (см. выше). Проверено на RTX 5070 Ti Laptop с 12 ГБ. Из сети скачиваются только публичные файлы предобученных энкодеров. Веса и любые файлы с фрагментами диалогов остаются в игнорируемом Git каталоге `artifacts/`. Команды выполняются из корня проекта в PowerShell. Достаточно исходных train и val, результаты ранних этапов нужны только для дополнительных сравнений.
+
+```powershell
+$py = ".venv\Scripts\python.exe"
+& $py -m price.fetch_encoders modern
+& $py -m price.fetch_encoders large
+& $py -m unittest discover -s tests
+& $py -m price.strong modern --folds 1 2 3 4 5 --save --predict-val
+& $py -m price.strong large --folds 1 2 3 4 5 --save --predict-val
+& $py -m price.compare --full modern-joint-384-seed42 --partner large-joint-384-seed42 --out reports/cv4.md
+& $py -m price.compare --full modern-joint-384-seed42 --partner large-joint-384-seed42 --out reports/cv4.md --with-val
+```
+
+Для пилотного запуска укажите `--folds 1`. Остальные фолды можно запустить с `--folds 2 3 4 5` при тех же настройках. Обучение перезаписывает оценки этих фолдов. Используйте неизменные версии входов и кода для всего прогона. Флаг `--predict-val` сохраняет оценки без подсчёта метрики. Команда `compare` выбирает модель и порог на train, записывает их в `artifacts/strong/combined/recipe.json`. Флаг `--with-val` включает оценку выбранной модели. При наличии `artifacts/minilm/Mix25-val.csv` из этапа 3 в отчёт также входят парные сравнения с предыдущим решением.
+
+Дополнительные эксперименты для воспроизведения [пилотов](reports/pilots4.md) и [проверки границ](reports/coverage4.md) требуют MiniLM в `artifacts/backbone` из этапа 3.
+
+```powershell
+& $py -m price.compare --coverage mini modern large --out reports/coverage4.md
+& $py -m price.strong mini
+& $py -m price.strong modern --task qa --save --predict-val
+& $py -m price.compare --pilots mini-joint-384-seed42 modern-joint-384-seed42 modern-qa-384-seed42 large-joint-384-seed42 --out reports/pilots4.md
+```
+
+Получение CSV из сохранённых моделей без обучения выполняется локально. Нужны каталоги энкодеров с конфигами и токенизаторами, файлы фолдов `*.safetensors`, их метаданные в `fold*-e3.json` и `recipe.json`. Для проверки на val флаг `--labeled` позволяет прочитать разметку и удаляет её до токенизации. Команда требует нового имени выходного файла.
+
+```powershell
+& $py -m price.predict_strong val.csv artifacts/strong/replay.csv --labeled
+& $py -m price.metric val.csv artifacts/strong/replay.csv
+```
+
+Для будущей подготовки ответа после выбора окончательного решения предусмотрены команды
+
+```powershell
+& $py -m price.predict_strong test.csv answer.csv
+& $py -m price.metric test.csv answer.csv --check-only
+```
 
 ## Проверка будущих предсказаний
 

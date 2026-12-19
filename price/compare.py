@@ -115,6 +115,31 @@ def inspect_mistakes(chats, best):
     return [[v, *counts[v]] for v in VERTICALS]
 
 
+def runners_up(chats, oof, head):
+    """How often is the alternative exact answer already the runner-up?"""
+    counts = defaultdict(lambda: np.zeros(5, dtype=int))
+    for chat in chats:
+        target = chat.target
+        scores = oof[chat.chat_id][head]
+        price, margin = winner(scores)
+        if target == NONE or margin < 0 or price == target:
+            continue
+        group = counts[chat.vertical]
+        group[0] += 1
+        second = target in sorted(scores, key=scores.get, reverse=True)[:2]
+        group[1] += int(second)
+        digits = "".join(filter(str.isdigit, price))
+        if digits and digits == "".join(filter(str.isdigit, target)):
+            group[2] += int(second)
+            group[3] += int(target.startswith(price))
+            group[4] += int(price.startswith(target))
+    return table(f"OOF · неверные суммы для {head}, порог 0, без NONE",
+                 ["Раздел", "Неверная цена", "Эталон второй", "Второй с теми же цифрами",
+                  "Те же цифры, ответ короче и в начале эталона",
+                  "Те же цифры, ответ длиннее и начинается с эталона"],
+                 [[v, *counts[v]] for v in VERTICALS])
+
+
 def pool(options, threshold=0.):
     """Apply the single-model cutoff to NONE before pooling posterior shares."""
     totals = defaultdict(lambda: -np.inf)
@@ -265,6 +290,16 @@ def compare_full(directory, name, epoch, with_val, output, partner=None):
     options = {h: [winner(oof[c.chat_id][h]) for c in train] for h in heads}
     fixed_preds = {h: mapping(train, predict(options[h], 0)) for h in heads}
     chosen = max(heads, key=lambda h: macro_f1(evaluate(train, fixed_preds[h])))
+    if partner:
+        single = max((h for h in heads if not h.startswith("AB-")),
+                     key=lambda h: macro_f1(evaluate(train, fixed_preds[h])))
+        duo = max((h for h in heads if h.startswith("AB-")),
+                  key=lambda h: macro_f1(evaluate(train, fixed_preds[h])))
+        audit.append(table(f"OOF · {duo} и разность относительно {single}, порог 0",
+                           ["F1", "2.5%", "Медиана", "97.5%"],
+                           bootstrap(train, fixed_preds[single], fixed_preds[duo])))
+        audit.append(compare_answers(train, fixed_preds[single], fixed_preds[duo],
+                                     f"OOF · переход от {single} к {duo} при пороге 0"))
     prefix = chosen.split("-")[0] + "-" if partner else ""
     if prefix+"list" in heads and prefix+"qa" in heads:
         audit.append(compare_answers(train, fixed_preds[prefix+"list"], fixed_preds[prefix+"qa"],
@@ -273,6 +308,7 @@ def compare_full(directory, name, epoch, with_val, output, partner=None):
                        ["Раздел", "Пропуск, цена на первом месте", "Другие пропуски",
                         "Те же цифры", "Вложенные строки с другими цифрами или без цифр", "Остальные неверные"],
                        inspect_mistakes(train, options[chosen])))
+    audit.append(runners_up(train, oof, chosen))
     for head, best in options.items():
         base = predict(best, 0)
         fixed.append(result(train, base, head))

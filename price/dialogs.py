@@ -12,6 +12,11 @@ from .windows import CATEGORY, DEFAULT
 
 MASKED = (-1, 0, 0)
 MAX_PRICE = 24
+MINI = ROOT.parent / "backbone"
+
+
+def mini_folder():
+    return MINI if (MINI / "tokenizer.json").exists() else DEFAULT
 
 
 @dataclass
@@ -38,7 +43,7 @@ class DialogTokenizer:
             tokenizer.no_padding()
             special = ("[CLS]", "[SEP]", "[PAD]")
         elif name == "mini":
-            tokenizer = Tokenizer.from_file(str(DEFAULT / "tokenizer.json"))
+            tokenizer = Tokenizer.from_file(str(mini_folder() / "tokenizer.json"))
             tokenizer.no_truncation()
             tokenizer.no_padding()
             special = ("<s>", "</s>", "<pad>")

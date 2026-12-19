@@ -11,16 +11,15 @@ from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig, AutoModel
 from transformers.utils import logging
 
-from .dialogs import MAX_PRICE
+from .dialogs import MAX_PRICE, mini_folder
 from .fetch_encoders import MODELS, ROOT, check
-from .windows import DEFAULT
 
 logging.set_verbosity_error()
 
 
 def backbone(name, random_init=False):
     """No remote code. The original RoBERTa checkpoint is read with weights_only."""
-    folder = DEFAULT if name == "mini" else ROOT / name
+    folder = mini_folder() if name == "mini" else ROOT / name
     config = AutoConfig.from_pretrained(folder, local_files_only=True)
     if random_init:
         return AutoModel.from_config(config, attn_implementation="sdpa")
