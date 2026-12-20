@@ -57,6 +57,14 @@ class PromptTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("peft"), "requires requirements-qwen.txt")
 class BatchTests(unittest.TestCase):
+    def test_conservative_currency_suffix(self):
+        from price.postprocess import correct_boundary
+        chat = Chat("7", "Goods", ((True, "12000 руб"), (False, "За 12,5к или 1000?")), "12,5к")
+        self.assertEqual(correct_boundary(chat, "12,5", ["12,5к"]), "12,5к")
+        self.assertEqual(correct_boundary(chat, "100", ["1000", "12000 руб"]), "100")
+        self.assertEqual(correct_boundary(chat, "12000", ["12000 руб"]), "12000")
+        self.assertEqual(correct_boundary(chat, NONE, ["12,5к"]), NONE)
+
     def test_direct_prompt_and_answer_boundary(self):
         from price.qspan import SpanFormatter
         chat = Chat("7", "Goods", ((False, "За 12,5к?"),), "12,5к")

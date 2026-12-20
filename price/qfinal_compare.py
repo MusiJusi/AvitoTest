@@ -35,14 +35,18 @@ def without_q4(ab, q1, q2, intent):
     return gated, factorized
 
 
-def collect(split):
+def collect(split, include_q4=True):
     chats, ab, ab_hash, directory, base = inputs(split)
     q1 = read_json(base / "choice.json")["scores"]
     q2 = read_json(base / "span.json")["scores"]
     validate_llm("choice", chats, ab, q1)
     validate_llm("span", chats, ab, q2)
     intent = load_full(chats, ab, ab_hash, directory, "intent")
-    _, models, _ = predictions(split, use_intent=True)
+    if include_q4:
+        _, models, _ = predictions(split, use_intent=True)
+    else:
+        models = {"stage6": {c.chat_id: vote(guess(q1[c.chat_id]), q2[c.chat_id]["prediction"],
+                                             guess(ab[c.chat_id]["AB-mix"])) for c in chats}}
     models["Q3-Q5-gated"], models["Q3-Q5-factorized"] = {}, {}
     for chat in chats:
         k = chat.chat_id
@@ -71,7 +75,8 @@ def compare():
 
 
 def assemble(policies):
-    chats, models, directory = collect("test")
+    without_q4_policies = {"stage6", "Q3-Q5-gated", "Q3-Q5-factorized"}
+    chats, models, directory = collect("test", include_q4=not set(policies) <= without_q4_policies)
     previous = read_answer(DEST / "answer.csv")
     if models["stage6"] != previous:
         raise ValueError("Stage-6 reconstruction changed")
