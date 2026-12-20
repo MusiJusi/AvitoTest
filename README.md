@@ -5,6 +5,7 @@
 - [Этап 6. Обновлённый план проверки QLoRA и критерии выбора модели](reports/plan6.md)
 - [Этап 6. Реализация и проверки первого пилота Qwen](reports/qpilot6.md)
 - [Этап 6. Результаты QLoRA и ансамбля, анализ ошибок](reports/stage6.md)
+- [Этап 6. Подготовка предварительной отправки Stepik](reports/submission6.md)
 - [Обзор открытых решений GitHub, результатов Stepik и кода](reports/github6.md)
 - [Этап 5. Что показала вложенная проверка на первом фолде](reports/stage5.md)
 - [Протокол, параметры и запуск пилота](reports/pilot-protocol.md) · [Таблицы](reports/pilot5.md)

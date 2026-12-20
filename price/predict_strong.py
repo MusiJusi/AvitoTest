@@ -16,7 +16,7 @@ from .models import FOLDS
 from .strong import HEADS, ROOT, SETTINGS, score
 
 
-def run_family(chats, folder, recipe):
+def run_family(chats, folder, recipe, *, all_heads=False):
     head = recipe["head"]
     epoch = recipe["epoch"]
     outputs = []
@@ -40,7 +40,7 @@ def run_family(chats, folder, recipe):
             raise ValueError("Mixed training configurations")
         model.load_state_dict(load_file(folder / f"fold{fold}.safetensors"), strict=True)
         scores = score(model, chats, examples, tokenizer.pad, budget, batch_size)
-        outputs.append([scores[c.chat_id][head] for c in chats])
+        outputs.append(scores if all_heads else [scores[c.chat_id][head] for c in chats])
         print(folder.name, fold, "done", flush=True)
     return outputs
 
