@@ -57,6 +57,74 @@ class PromptTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("peft"), "requires requirements-qwen.txt")
 class BatchTests(unittest.TestCase):
+    def test_selective_abstention(self):
+        from price.qabstain import veto
+        chat = Chat("7", "Transport", ((False, "А 40?"),), None)
+        votes = ["40", "40", NONE]
+        scores = {"40": -.8, NONE: -.6}
+        self.assertEqual(veto(chat, "40", votes, -1., scores), NONE)
+        self.assertEqual(veto(chat, "40", votes, 1., scores), "40")
+        self.assertEqual(veto(chat, "40", votes, -1., {NONE: -1.}), "40")
+        self.assertEqual(veto(chat, "40", votes, -1., {"40": -.6, NONE: -.6}), "40")
+        self.assertEqual(veto(chat, "40", ["40"]*3, -1., scores), "40")
+        self.assertEqual(veto(chat, NONE, votes, -1., scores), NONE)
+
+    def test_pairwise_comparison(self):
+        from price.qpair import alternative, choose, prompts
+        self.assertEqual(alternative("90", [NONE, "90", "90"]), NONE)
+        self.assertIsNone(alternative("90", [NONE, "90", "110"]))
+        self.assertIsNone(alternative("90", [NONE, "110"]))
+        chat = Chat("7", "Transport", ((False, "Могу за 90."),), None)
+        fmt = Formatter(CharTokenizer(), 1024)
+        first, second = prompts(fmt, chat, NONE, "90", 0)
+        self.assertIn("A) NONE\nB) 90", fmt.tokenizer.decode(first.ids))
+        self.assertIn("A) 90\nB) NONE", fmt.tokenizer.decode(second.ids))
+        self.assertEqual(choose(NONE, "90", [NONE, "90", 3., 1.])["presence"], NONE)
+        strong = choose(NONE, "90", [NONE, "90", 3., 3.])
+        self.assertEqual(strong, {"baseline": NONE, "presence": "90", "amount": NONE})
+        self.assertEqual(choose("90", "110", ["90", "110", 3., 3.])["amount"], "110")
+
+    def test_numeric_disagreement_and_trim(self):
+        from price.refine import HEADS, alternate, trim_extra
+        chat = Chat("7", "Goods", ((False, "Хочу за 2500 сегодня, могу за 2800 руб"),), None)
+        votes = ["2500", "2500", "2800 руб"]
+        self.assertEqual(alternate(chat, "2500", votes, {"2800 руб": 2.}), "2800 руб")
+        self.assertEqual(alternate(chat, NONE, votes, {"2800 руб": 2.}), NONE)
+        self.assertEqual(alternate(chat, "2500", votes, {"2800": 2.}), "2500")
+        self.assertEqual(alternate(chat, "2800 руб", ["2800"], {"2800": 2.}), "2800 руб")
+        ab = {name: {"2500": 2.} for name in (*HEADS, "AB-mix")}
+        self.assertEqual(trim_extra(chat, "2500 сегодня", ab), "2500")
+        money = Chat("7", "Goods", ((False, "За 2500 рублей?"),), None)
+        self.assertEqual(trim_extra(money, "2500 рублей", ab), "2500 рублей")
+        ab["AB-mix"] = {}
+        self.assertEqual(trim_extra(chat, "2500 сегодня", ab), "2500 сегодня")
+
+    def test_hard_case_arbitration(self):
+        from price.qarbiter import policies
+        chat = Chat("7", "Goods", ((False, "За 2500?"),), None)
+        base = {"combined": NONE, "control": NONE, "trim": NONE}
+        row = (chat, base, ["2500", NONE, NONE], {}, {"2500": 3.}, 3.)
+        yes, no = {"2500": 3.}, {"2500": -3.}
+        self.assertEqual(policies(row, [yes, yes])["presence"], "2500")
+        self.assertEqual(policies(row, [yes, no])["presence"], NONE)
+        self.assertEqual(policies((*row[:-1], -3.), [yes, yes])["presence"], NONE)
+
+    def test_scoring_answers_requires_model_support(self):
+        from price.qconfidence import decide
+        chat = Chat("7", "Transport", ((False, "За 30 или 35?"),), None)
+        row = ("val", chat, NONE, ["30", NONE, NONE], {"AB-mix": {"30": -2.}},
+               {"30": 1.}, 1.)
+        strong = {"30": -.01, NONE: -3.}
+        self.assertEqual(decide(row, strong)["presence"], "30")
+        self.assertEqual(decide(row, strong)["confident"], "30")
+        self.assertEqual(decide((*row[:-1], -1.), strong)["presence"], NONE)
+        self.assertEqual(decide(row, {"35": -.01, NONE: -3.})["presence"], NONE)
+        self.assertEqual(decide(row, {"30": -.01, NONE: -.1})["confident"], NONE)
+        self.assertEqual(decide(row, {"30": -.01})["sequence"], NONE)
+        # A previous change in the final ensemble has priority over greedy votes.
+        protected = (*row[:2], "35", *row[3:])
+        self.assertEqual(set(decide(protected, strong).values()), {"35"})
+
     def test_conservative_currency_suffix(self):
         from price.postprocess import correct_boundary
         chat = Chat("7", "Goods", ((True, "12000 руб"), (False, "За 12,5к или 1000?")), "12,5к")
